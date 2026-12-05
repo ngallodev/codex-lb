@@ -4,10 +4,10 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Collection
+from collections.abc import AsyncGenerator, Collection
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Protocol, cast
+from typing import Any, Protocol, cast
 
 from app.core.balancer.logic import RATE_LIMITED_MIN_COOLDOWN_SECONDS
 from app.core.plan_types import normalize_account_plan_type
@@ -360,7 +360,7 @@ async def _invalidate_usage_refresh_caches() -> None:
 
 
 @contextlib.asynccontextmanager
-async def _background_accounts_repo() -> AsyncIterator[AccountsRepository]:
+async def _background_accounts_repo() -> AsyncGenerator[AccountsRepository]:
     async with get_background_session() as session:
         try:
             yield AccountsRepository(session)
@@ -604,23 +604,30 @@ async def _resolve_reset_evidence(
         matching_slots = 0
         anchored: _ResetEvidence | None = None
         for window in _RESET_EVIDENCE_WINDOWS:
-            history = [
+            rows = [
                 entry
                 for entry in await usage_repo.history_since(account.id, window, since)
                 if entry.recorded_at > since
             ]
+            # Whole-second precision excludes these rows as recovery anchors,
+            # but a fractional block-second row can still identify a competing slot.
+            history = [entry for entry in rows if naive_utc_to_epoch(entry.recorded_at) > account.blocked_at]
             baseline = _matching_baseline(
                 history,
                 expected_reset_at=account.reset_at,
                 reset_at_tolerance_seconds=_BLOCK_RESET_MATCH_TOLERANCE_SECONDS,
             )
             if baseline is None:
+                if (
+                    _matching_baseline(
+                        rows,
+                        expected_reset_at=account.reset_at,
+                        reset_at_tolerance_seconds=_BLOCK_RESET_MATCH_TOLERANCE_SECONDS,
+                    )
+                    is not None
+                ):
+                    matching_slots += 1
                 continue
-            # Uniqueness is decided by the matching baseline, not by whether a
-            # transition followed it. A second slot carrying this deadline means
-            # the deadline does not identify the blocked window even when that
-            # slot has not reset -- and that unreset slot may be the exhausted
-            # one that produced the 429.
             matching_slots += 1
             transition = _latest_confirmed_reset_transition_from(history, baseline)
             if transition is not None:
